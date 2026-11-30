@@ -1,0 +1,8 @@
+Gabriel De La Cruz
+EUID: gad0126
+
+AI was used to help design each project. I ran into many hiccups on my own, so I used AI to guide me on what I should and shouldn't do.
+I fed Gemini prompts like, "I have an assignment, requirements below, and im not sure how to get started. can i just do this on vs code 
+and that's it?". I also fed it prompts for Project 2 and 3, like, "I need to do project 3 asap and I'm worried ill need to implement project 2. 
+I havent implemented it."
+Gemini also was used to cover any errors and make sure that everything works as intended.
