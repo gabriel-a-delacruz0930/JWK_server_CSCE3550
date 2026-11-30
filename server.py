@@ -1,12 +1,11 @@
 import base64
 import hashlib
-import json
 import os
 import sqlite3
 import time
 import uuid
 from collections import defaultdict, deque
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import jwt
 from argon2 import PasswordHasher
@@ -18,13 +17,10 @@ from flask import Flask, jsonify, request
 DB_FILE = "totally_not_my_privateKeys.db"
 app = Flask(__name__)
 ph = PasswordHasher()
-
-# Optional rate limiter state: ip -> deque of timestamps
 request_log = defaultdict(deque)
 
 
 def get_aes_key() -> bytes:
-    """Derive a 32-byte AES-256 key from NOT_MY_KEY environment variable."""
     secret = os.environ.get("NOT_MY_KEY")
     if not secret:
         raise RuntimeError("NOT_MY_KEY environment variable is not set.")
@@ -32,19 +28,14 @@ def get_aes_key() -> bytes:
 
 
 def encrypt_pem(pem_bytes: bytes) -> bytes:
-    """Encrypt PEM bytes using AES-256-GCM (nonce prepended to ciphertext)."""
     aesgcm = AESGCM(get_aes_key())
     nonce = os.urandom(12)
-    ciphertext = aesgcm.encrypt(nonce, pem_bytes, None)
-    return nonce + ciphertext
+    return nonce + aesgcm.encrypt(nonce, pem_bytes, None)
 
 
 def decrypt_pem(blob: bytes) -> bytes:
-    """Decrypt AES-256-GCM blob back to PEM bytes."""
     aesgcm = AESGCM(get_aes_key())
-    nonce = blob[:12]
-    ciphertext = blob[12:]
-    return aesgcm.decrypt(nonce, ciphertext, None)
+    return aesgcm.decrypt(blob[:12], blob[12:], None)
 
 
 def get_db() -> sqlite3.Connection:
@@ -101,17 +92,11 @@ def init_db_and_keys() -> None:
     )
 
     now = int(time.time())
+    if cur.execute("SELECT COUNT(*) AS cnt FROM keys WHERE exp <= ?;", (now,)).fetchone()["cnt"] == 0:
+        cur.execute("INSERT INTO keys(key, exp) VALUES (?, ?);", (encrypt_pem(generate_rsa_pem()), now - 3600))
 
-    # Ensure at least one expired key and one valid key exist
-    cur.execute("SELECT COUNT(*) AS cnt FROM keys WHERE exp <= ?;", (now,))
-    if cur.fetchone()["cnt"] == 0:
-        expired_enc = encrypt_pem(generate_rsa_pem())
-        cur.execute("INSERT INTO keys(key, exp) VALUES (?, ?);", (expired_enc, now - 3600))
-
-    cur.execute("SELECT COUNT(*) AS cnt FROM keys WHERE exp > ?;", (now,))
-    if cur.fetchone()["cnt"] == 0:
-        valid_enc = encrypt_pem(generate_rsa_pem())
-        cur.execute("INSERT INTO keys(key, exp) VALUES (?, ?);", (valid_enc, now + 3600))
+    if cur.execute("SELECT COUNT(*) AS cnt FROM keys WHERE exp > ?;", (now,)).fetchone()["cnt"] == 0:
+        cur.execute("INSERT INTO keys(key, exp) VALUES (?, ?);", (encrypt_pem(generate_rsa_pem()), now + 3600))
 
     conn.commit()
     conn.close()
@@ -181,10 +166,8 @@ def register():
     except sqlite3.IntegrityError:
         conn.close()
         return jsonify({"error": "username or email already exists"}), 409
-    finally:
-        if conn:
-            conn.close()
 
+    conn.close()
     return jsonify({"password": raw_password}), 201
 
 
@@ -192,7 +175,6 @@ def register():
 def auth():
     client_ip = request.remote_addr or "127.0.0.1"
 
-    # Rate limit: max 10 requests/sec; do NOT log rejected requests
     if is_rate_limited(client_ip, limit=10, window_sec=1.0):
         return jsonify({"error": "Too Many Requests"}), 429
 
@@ -215,27 +197,20 @@ def auth():
         conn.close()
         return jsonify({"error": "No matching signing key found"}), 500
 
-    # Resolve user_id if username is sent in JSON payload
     body = request.get_json(silent=True) or {}
     username = body.get("username")
     user_id = None
     if username:
-        user_row = conn.execute(
-            "SELECT id FROM users WHERE username = ?;", (username,)
-        ).fetchone()
+        user_row = conn.execute("SELECT id FROM users WHERE username = ?;", (username,)).fetchone()
         if user_row:
             user_id = user_row["id"]
-            conn.execute(
-                "UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?;",
-                (user_id,),
-            )
+            conn.execute("UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?;", (user_id,))
 
     pem_bytes = decrypt_pem(row["key"])
-    exp_dt = datetime.fromtimestamp(row["exp"], tz=timezone.utc)
     payload = {
         "sub": username or "userABC",
         "iat": datetime.now(timezone.utc),
-        "exp": exp_dt,
+        "exp": datetime.fromtimestamp(row["exp"], tz=timezone.utc),
     }
     token = jwt.encode(
         payload,
@@ -244,10 +219,7 @@ def auth():
         headers={"kid": str(row["kid"])},
     )
 
-    conn.execute(
-        "INSERT INTO auth_logs(request_ip, user_id) VALUES (?, ?);",
-        (client_ip, user_id),
-    )
+    conn.execute("INSERT INTO auth_logs(request_ip, user_id) VALUES (?, ?);", (client_ip, user_id))
     conn.commit()
     conn.close()
 
